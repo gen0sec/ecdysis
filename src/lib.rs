@@ -22,6 +22,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::exit,
+    time::Duration,
 };
 
 use socket2::Socket;
@@ -30,6 +31,7 @@ use socket2::Socket;
 pub use {crate::seqpacket::UnixSeqpacketListenerStream, tokio_seqpacket::UnixSeqpacketListener};
 
 use executioner::{upgrade, UpgradeFinished};
+pub use executioner::{UpgradeError, DEFAULT_READY_TIMEOUT};
 use inheriter::{init_child, InheritError};
 use registry::{ListenerRegistry, SockInfo};
 
@@ -60,6 +62,7 @@ pub struct Ecdysis {
     registry: ListenerRegistry,
     ready_notifier: Option<os_pipe::PipeWriter>,
     pid_file: Option<PathBuf>,
+    ready_timeout: Duration,
     child: bool,
 }
 
@@ -96,6 +99,7 @@ impl Ecdysis {
             ready_notifier,
             child,
             pid_file: None,
+            ready_timeout: DEFAULT_READY_TIMEOUT,
         }
     }
 
@@ -115,6 +119,22 @@ impl Ecdysis {
     /// error from the `upgrade` method.
     pub fn set_pid_file<P: AsRef<Path>>(&mut self, pid_file: P) {
         self.pid_file = Some(PathBuf::from(pid_file.as_ref()))
+    }
+
+    /// Set how long `upgrade` waits for the child to call `ready`. A child that has not called
+    /// it when the timeout runs out is killed, and `upgrade` returns
+    /// [`UpgradeError::ChildTimeout`]; the parent keeps running and serving in the meantime.
+    /// Defaults to [`DEFAULT_READY_TIMEOUT`] (5 seconds).
+    ///
+    /// Raise it for applications whose start-up takes longer than that, or whose start-up time
+    /// varies with load: every upgrade attempt that times out costs a whole start-up.
+    pub fn set_ready_timeout(&mut self, ready_timeout: Duration) {
+        self.ready_timeout = ready_timeout;
+    }
+
+    /// How long `upgrade` waits for the child to call `ready`. See `set_ready_timeout`.
+    pub fn ready_timeout(&self) -> Duration {
+        self.ready_timeout
     }
 
     fn write_pidfile(&self) -> io::Result<()> {
@@ -142,11 +162,13 @@ impl Ecdysis {
     }
 
     /// Begin the upgrade procedure. The process that calls upgrade becomes the parent, and sets
-    /// up, then executes the fork/exec to start the child process.
+    /// up, then executes the fork/exec to start the child process. It returns once the child
+    /// has called `ready`, or with an error if the child exits or does not call `ready` within
+    /// the ready timeout (see `set_ready_timeout`).
     pub fn upgrade(&self) -> UpgradeFinished {
         let fds = self.registry.get_fds_for_child();
         log::warn!("Ecdysis starting upgrade");
-        upgrade(fds).map_err(|e| {
+        upgrade(fds, self.ready_timeout).map_err(|e| {
             log::warn!("Upgrade failed! - {e}");
             let _ = self.write_pidfile();
             e
@@ -334,5 +356,19 @@ impl Ecdysis {
             unix_datagram_to_parent_option,
             unix_datagram_to_child_result,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ready_timeout_defaults_to_five_seconds_and_can_be_set() {
+        let mut ecdysis = Ecdysis::new();
+        assert_eq!(ecdysis.ready_timeout(), Duration::from_secs(5));
+
+        ecdysis.set_ready_timeout(Duration::from_secs(30));
+        assert_eq!(ecdysis.ready_timeout(), Duration::from_secs(30));
     }
 }

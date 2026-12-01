@@ -1,3 +1,9 @@
+1.2.0-gen0sec.1
+- 2026-12-01 Make the upgrade ready timeout configurable (Ecdysis::set_ready_timeout,
+  TokioEcdysisBuilder::set_ready_timeout); the default stays 5 seconds. The parent's
+  wait for the child now ends as soon as the child is ready instead of on the next
+  500 ms poll. Export UpgradeError and DEFAULT_READY_TIMEOUT.
+
 
 1.1.1
 - 2026-04-10 Fix Cargo.toml formatting
