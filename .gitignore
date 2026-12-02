@@ -22,3 +22,6 @@ target/
 tags
 
 
+
+# written by the integration tests
+/pidfile
