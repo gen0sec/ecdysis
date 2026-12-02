@@ -1,7 +1,5 @@
 //! Tokio wrappers for Ecdysis
 
-#[cfg(feature = "systemd_notify")]
-use std::time::Duration;
 use std::{
     future::Future,
     io, mem,
@@ -11,6 +9,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
     thread,
+    time::Duration,
 };
 
 #[cfg(feature = "systemd_sockets")]
@@ -214,6 +213,12 @@ impl TokioEcdysisBuilder {
     /// Set a pidfile for this application. See Ecdysis::set_pid_file()
     pub fn set_pid_file<P: AsRef<Path>>(&mut self, pid_file: P) {
         self.tokio_ecdysis.inner.set_pid_file(pid_file)
+    }
+
+    /// Set how long an upgrade waits for the child to declare itself ready. See
+    /// [`Ecdysis::set_ready_timeout()`].
+    pub fn set_ready_timeout(&mut self, ready_timeout: Duration) {
+        self.tokio_ecdysis.inner.set_ready_timeout(ready_timeout)
     }
 
     #[cfg(feature = "systemd_notify")]
@@ -715,9 +720,10 @@ impl TokioEcdysisUpgrader {
 
         let (tx, rx) = channel();
         let fds = self.tokio_ecdysis.inner.registry.get_fds_for_child();
+        let ready_timeout = self.tokio_ecdysis.inner.ready_timeout();
         log::warn!("Ecdysis starting upgrade");
         thread::spawn(move || {
-            if let Err(e) = tx.send(upgrade(fds)) {
+            if let Err(e) = tx.send(upgrade(fds, ready_timeout)) {
                 panic!(
                     "Cannot send upgrade result{}",
                     e.map_or_else(|e| format!(": {e}"), |()| "!".into())

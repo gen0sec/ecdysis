@@ -25,6 +25,19 @@ There are [many ways to implement graceful upgrades](https://blog.cloudflare.com
 * Crashing during initialisation is OK
 * Only a single upgrade is ever run in parallel
 
+## Upgrade ready timeout
+
+When an upgrade starts, the parent waits for the child to call `ready`. A child that has not done so when the ready timeout runs out is killed, the upgrade fails with `UpgradeError::ChildTimeout`, and the parent carries on serving. The timeout defaults to 5 seconds (`DEFAULT_READY_TIMEOUT`). Applications whose start-up takes longer, or varies with load, can raise it before the upgrade is triggered:
+
+```rust,no_run
+use std::time::Duration;
+
+let mut ecdysis = ecdysis::Ecdysis::new();
+ecdysis.set_ready_timeout(Duration::from_secs(30));
+```
+
+`TokioEcdysisBuilder::set_ready_timeout` does the same for the Tokio wrapper.
+
 ## Features
 
 `ecdysis` provides an extension for working with [Tokio streams](https://docs.rs/tokio-stream/latest/tokio_stream/) in a reactor environment when the feature `tokio_ecdysis` is enabled (enabled by default).
