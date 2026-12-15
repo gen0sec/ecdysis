@@ -1,3 +1,10 @@
+1.2.0-gen0sec.2
+- 2026-12-16 Reap a child that fails the upgrade. When the child closed the ready pipe
+  without declaring ready while it was still being torn down, the parent dropped it
+  unreaped and it became a zombie. The parent now waits for it until the ready deadline
+  (at least 500 ms), then kills it, and reaps it either way; its exit status is logged.
+
+
 1.2.0-gen0sec.1
 - 2026-12-01 Make the upgrade ready timeout configurable (Ecdysis::set_ready_timeout,
   TokioEcdysisBuilder::set_ready_timeout); the default stays 5 seconds. The parent's

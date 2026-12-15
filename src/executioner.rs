@@ -2,7 +2,7 @@ use std::{
     env,
     io::{Error, Read},
     os::unix::{io::AsRawFd, process::CommandExt},
-    process::{Child, Command},
+    process::{Child, Command, ExitStatus},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -26,6 +26,10 @@ pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 // The parent checks on the child at least this often while it waits for the ready signal.
 const MAX_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+// A child that failed the upgrade gets at least this long to finish exiting before it is killed,
+// even when it failed right at the ready deadline.
+const MIN_FAILED_EXIT_GRACE: Duration = MAX_POLL_INTERVAL;
 
 #[derive(derive_more::From, derive_more::Display)]
 #[display("{_variant}")]
@@ -56,7 +60,23 @@ pub fn upgrade(fds: Vec<ListenerInfo>, ready_timeout: Duration) -> UpgradeFinish
     let (recv_ready, send_listeners) = pipes.take_pipes();
 
     let send = send_fds(send_listeners, fds);
-    let waitc = wait_child(child, ready_timeout, &UPGRADING);
+    let res = supervise_child(child, recv_ready, ready_timeout, &UPGRADING);
+
+    // this won't tell us anything new
+    let _ = send.join();
+    res
+}
+
+// Wait for the child to declare itself ready, or to fail, and settle what becomes of it. Clears
+// `upgrading` once the outcome is known.
+fn supervise_child(
+    child: Child,
+    recv_ready: os_pipe::PipeReader,
+    ready_timeout: Duration,
+    upgrading: &'static AtomicBool,
+) -> UpgradeFinished {
+    let deadline = Instant::now() + ready_timeout;
+    let waitc = wait_child(child, ready_timeout, upgrading);
     let waitr = wait_ready(recv_ready);
 
     // The waitr thread is the arbiter of "moving on". It will
@@ -67,12 +87,19 @@ pub fn upgrade(fds: Vec<ListenerInfo>, ready_timeout: Duration) -> UpgradeFinish
         _ => Err(UpgradeError::ChildExit),
     };
 
-    UPGRADING.store(false, Ordering::Release);
+    upgrading.store(false, Ordering::Release);
 
     // Now we've cancelled timeout, so wait for that:
     waitc.thread().unpark();
     match waitc.join() {
-        Ok(Ok(())) => (), // child still running
+        // child still running: on success it carries on as the new process, so let it go
+        Ok(Ok(child)) if res.is_ok() => drop(child),
+        // The child failed (it closed the ready pipe, or wrote something other than OK) but was
+        // still running when last checked, typically because it is still being torn down. Reap
+        // it, so that no zombie is left behind.
+        Ok(Ok(child)) => {
+            let _ = reap_failed_child(child, deadline.max(Instant::now() + MIN_FAILED_EXIT_GRACE));
+        }
         Ok(Err(e)) => {
             res = Err(e); // child exited or a timeout happened, this gives us which
                           // even if the child declared ready, overwrite that, because the child
@@ -81,8 +108,6 @@ pub fn upgrade(fds: Vec<ListenerInfo>, ready_timeout: Duration) -> UpgradeFinish
         Err(_) => panic!("Thread error in upgrade!"),
     }
 
-    // this won't tell us anything new
-    let _ = send.join();
     res
 }
 
@@ -168,13 +193,13 @@ fn send_fds(
 
 // Check that the child is still running for `timeout` after launch. If the child exits or there
 // is a timeout, exit the thread. In the case of a timeout, kill the child before exiting. Thread
-// exits successfully if neither of those conditions have been met when the spawning thread sets
-// `upgrading` to false (and unparks this thread).
+// exits successfully, handing back the still running child, if neither of those conditions have
+// been met when the spawning thread sets `upgrading` to false (and unparks this thread).
 fn wait_child(
     mut child: Child,
     timeout: Duration,
     upgrading: &'static AtomicBool,
-) -> thread::JoinHandle<UpgradeFinished> {
+) -> thread::JoinHandle<Result<Child, UpgradeError>> {
     thread::spawn(move || {
         let start = Instant::now();
         let poll = poll_interval(timeout);
@@ -187,7 +212,7 @@ fn wait_child(
             proc_wait(&mut child)?;
 
             if !upgrading.load(Ordering::Acquire) {
-                return proc_wait(&mut child);
+                return proc_wait(&mut child).map(|()| child);
             }
         }
 
@@ -207,7 +232,49 @@ fn poll_interval(timeout: Duration) -> Duration {
 fn proc_wait(child: &mut Child) -> UpgradeFinished {
     match child.try_wait() {
         Ok(None) => Ok(()),
-        _ => Err(UpgradeError::ChildExit),
+        Ok(Some(status)) => {
+            log::warn!("Upgrade child {} exited: {status}", child.id());
+            Err(UpgradeError::ChildExit)
+        }
+        Err(_) => Err(UpgradeError::ChildExit),
+    }
+}
+
+// Wait for a child that failed the upgrade to exit, polling until `deadline`, then kill it if it
+// is still running. Either way the child is reaped. Returns its exit status, if it could be had.
+fn reap_failed_child(mut child: Child, deadline: Instant) -> Option<ExitStatus> {
+    let mut pause = Duration::from_millis(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                log::warn!("Failed upgrade child {} exited: {status}", child.id());
+                return Some(status);
+            }
+            Ok(None) => (),
+            Err(e) => {
+                log::warn!("Failed upgrade child {}: {e}", child.id());
+                return None;
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        thread::sleep(pause.min(deadline - now));
+        pause = (pause * 2).min(Duration::from_millis(50));
+    }
+
+    log::warn!(
+        "Failed upgrade child {} did not exit in time, killing it",
+        child.id()
+    );
+    let _ = child.kill();
+    match child.wait() {
+        Ok(status) => Some(status),
+        Err(e) => {
+            log::warn!("Failed upgrade child {}: {e}", child.id());
+            None
+        }
     }
 }
 
@@ -360,6 +427,98 @@ mod tests {
         assert!(res.is_ok());
         let elapsed = start.elapsed();
         assert!(elapsed < MAX_POLL_INTERVAL, "{elapsed:?}");
+        kill_and_reap(pid);
+    }
+
+    // Spawn `sh -c script` with the write end of a fresh "ready" pipe as its stdout, the way an
+    // upgraded child holds the ready pipe. Only the child holds the write end afterwards.
+    fn spawn_with_ready_pipe(script: &str) -> (Child, os_pipe::PipeReader) {
+        let (recv_ready, send_ready) = os_pipe::pipe().expect("ready pipe");
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .stdout(send_ready)
+            .spawn()
+            .expect("spawn sh");
+        (child, recv_ready)
+    }
+
+    // `waitpid(pid, WNOHANG)` fails with ECHILD only once the child has been reaped.
+    fn assert_reaped(pid: u32) {
+        let pid = nix::unistd::Pid::from_raw(pid as i32);
+        let res = nix::sys::wait::waitpid(pid, Some(nix::sys::wait::WaitPidFlag::WNOHANG));
+        assert_eq!(
+            res,
+            Err(nix::errno::Errno::ECHILD),
+            "child {pid} was not reaped"
+        );
+    }
+
+    #[test]
+    fn a_child_that_fails_while_still_tearing_down_is_reaped() {
+        static UPGRADING: AtomicBool = AtomicBool::new(true);
+        // Closes the ready pipe without declaring ready, then takes a while to exit: the
+        // ready wait ends at once, while the child is still running.
+        let (child, recv_ready) = spawn_with_ready_pipe("exec >&-; sleep 0.3; exit 3");
+        let pid = child.id();
+
+        let res = supervise_child(child, recv_ready, Duration::from_secs(60), &UPGRADING);
+
+        assert!(matches!(res, Err(UpgradeError::ChildExit)));
+        assert_reaped(pid);
+    }
+
+    #[test]
+    fn a_failed_child_that_does_not_exit_is_killed_and_reaped() {
+        static UPGRADING: AtomicBool = AtomicBool::new(true);
+        let (child, recv_ready) = spawn_with_ready_pipe("exec >&-; exec sleep 30");
+        let pid = child.id();
+        let start = Instant::now();
+
+        let res = supervise_child(child, recv_ready, Duration::from_millis(300), &UPGRADING);
+
+        assert!(matches!(res, Err(UpgradeError::ChildExit)));
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert_reaped(pid);
+    }
+
+    #[test]
+    fn reaping_a_failed_child_surfaces_its_exit_status() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let child = Command::new("sh")
+            .args(["-c", "sleep 0.1; exit 3"])
+            .spawn()
+            .expect("spawn sh");
+        let pid = child.id();
+        let status = reap_failed_child(child, Instant::now() + Duration::from_secs(30));
+        assert_eq!(status.and_then(|s| s.code()), Some(3));
+        assert_reaped(pid);
+
+        let child = spawn_sleeper();
+        let pid = child.id();
+        let status = reap_failed_child(child, Instant::now() + Duration::from_millis(50));
+        assert_eq!(
+            status.and_then(|s| s.signal()),
+            Some(nix::sys::signal::Signal::SIGKILL as i32)
+        );
+        assert_reaped(pid);
+    }
+
+    #[test]
+    fn a_ready_child_is_left_running_and_the_upgrade_ends_promptly() {
+        static UPGRADING: AtomicBool = AtomicBool::new(true);
+        let (child, recv_ready) = spawn_with_ready_pipe("printf OK; exec sleep 30");
+        let pid = child.id();
+        let start = Instant::now();
+
+        let res = supervise_child(child, recv_ready, Duration::from_secs(60), &UPGRADING);
+
+        assert!(res.is_ok());
+        let elapsed = start.elapsed();
+        assert!(elapsed < MAX_POLL_INTERVAL, "{elapsed:?}");
+        assert!(nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok());
         kill_and_reap(pid);
     }
 
