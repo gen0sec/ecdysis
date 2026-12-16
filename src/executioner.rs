@@ -49,34 +49,69 @@ pub enum UpgradeError {
 }
 
 pub fn upgrade(fds: Vec<ListenerInfo>, ready_timeout: Duration) -> UpgradeFinished {
-    // Equivalent to .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err()
-    if UPGRADING.swap(true, Ordering::Acquire) {
-        return Err(UpgradeError::NotStarted(String::from("Already in upgrade")));
-    }
+    run_upgrade(fds, ready_timeout, &UPGRADING, exec_upgraded)
+}
 
+// The body of `upgrade`, with the flag and the way the child is launched passed in, for tests.
+fn run_upgrade(
+    fds: Vec<ListenerInfo>,
+    ready_timeout: Duration,
+    upgrading: &'static AtomicBool,
+    spawn: impl FnOnce(&FdPair, Vec<ListenerInfo>) -> Result<Child, Error>,
+) -> UpgradeFinished {
+    // Cleared again on every path, early errors and panics included: when it is dropped here on an
+    // early return, or by `supervise_child` once the outcome is known.
+    let Some(upgrading) = UpgradingGuard::acquire(upgrading) else {
+        return Err(UpgradeError::NotStarted(String::from("Already in upgrade")));
+    };
+
+    // On an early return below, whatever was created so far is dropped and so closed: the pipe
+    // ends (`UpgradePipes`, and `FdPair` for the duplicated child ends). No child exists until
+    // `spawn` succeeds, and nothing after it can return early.
     log::debug!("In child, inherited files should be:\n {:?}", fds);
     let pipes = UpgradePipes::new()?;
-    let child = exec_upgraded(&pipes.fds, fds.clone())?;
+    let child = spawn(&pipes.fds, fds.clone())?;
     let (recv_ready, send_listeners) = pipes.take_pipes();
 
     let send = send_fds(send_listeners, fds);
-    let res = supervise_child(child, recv_ready, ready_timeout, &UPGRADING);
+    let res = supervise_child(child, recv_ready, ready_timeout, upgrading);
 
     // this won't tell us anything new
     let _ = send.join();
     res
 }
 
-// Wait for the child to declare itself ready, or to fail, and settle what becomes of it. Clears
-// `upgrading` once the outcome is known.
+// Holds the `upgrading` flag for the length of an upgrade and clears it when dropped.
+struct UpgradingGuard(&'static AtomicBool);
+
+impl UpgradingGuard {
+    // `None` if an upgrade is already running.
+    fn acquire(flag: &'static AtomicBool) -> Option<Self> {
+        // Equivalent to .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err()
+        if flag.swap(true, Ordering::Acquire) {
+            None
+        } else {
+            Some(Self(flag))
+        }
+    }
+}
+
+impl Drop for UpgradingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+// Wait for the child to declare itself ready, or to fail, and settle what becomes of it. Releases
+// `upgrading` (clears the flag) once the outcome is known.
 fn supervise_child(
     child: Child,
     recv_ready: os_pipe::PipeReader,
     ready_timeout: Duration,
-    upgrading: &'static AtomicBool,
+    upgrading: UpgradingGuard,
 ) -> UpgradeFinished {
     let deadline = Instant::now() + ready_timeout;
-    let waitc = wait_child(child, ready_timeout, upgrading);
+    let waitc = wait_child(child, ready_timeout, upgrading.0);
     let waitr = wait_ready(recv_ready);
 
     // The waitr thread is the arbiter of "moving on". It will
@@ -87,7 +122,7 @@ fn supervise_child(
         _ => Err(UpgradeError::ChildExit),
     };
 
-    upgrading.store(false, Ordering::Release);
+    drop(upgrading);
 
     // Now we've cancelled timeout, so wait for that:
     waitc.thread().unpark();
@@ -443,6 +478,10 @@ mod tests {
         (child, recv_ready)
     }
 
+    fn upgrading(flag: &'static AtomicBool) -> UpgradingGuard {
+        UpgradingGuard::acquire(flag).expect("no upgrade running")
+    }
+
     // `waitpid(pid, WNOHANG)` fails with ECHILD only once the child has been reaped.
     fn assert_reaped(pid: u32) {
         let pid = nix::unistd::Pid::from_raw(pid as i32);
@@ -456,13 +495,18 @@ mod tests {
 
     #[test]
     fn a_child_that_fails_while_still_tearing_down_is_reaped() {
-        static UPGRADING: AtomicBool = AtomicBool::new(true);
+        static UPGRADING: AtomicBool = AtomicBool::new(false);
         // Closes the ready pipe without declaring ready, then takes a while to exit: the
         // ready wait ends at once, while the child is still running.
         let (child, recv_ready) = spawn_with_ready_pipe("exec >&-; sleep 0.3; exit 3");
         let pid = child.id();
 
-        let res = supervise_child(child, recv_ready, Duration::from_secs(60), &UPGRADING);
+        let res = supervise_child(
+            child,
+            recv_ready,
+            Duration::from_secs(60),
+            upgrading(&UPGRADING),
+        );
 
         assert!(matches!(res, Err(UpgradeError::ChildExit)));
         assert_reaped(pid);
@@ -470,12 +514,17 @@ mod tests {
 
     #[test]
     fn a_failed_child_that_does_not_exit_is_killed_and_reaped() {
-        static UPGRADING: AtomicBool = AtomicBool::new(true);
+        static UPGRADING: AtomicBool = AtomicBool::new(false);
         let (child, recv_ready) = spawn_with_ready_pipe("exec >&-; exec sleep 30");
         let pid = child.id();
         let start = Instant::now();
 
-        let res = supervise_child(child, recv_ready, Duration::from_millis(300), &UPGRADING);
+        let res = supervise_child(
+            child,
+            recv_ready,
+            Duration::from_millis(300),
+            upgrading(&UPGRADING),
+        );
 
         assert!(matches!(res, Err(UpgradeError::ChildExit)));
         let elapsed = start.elapsed();
@@ -508,18 +557,53 @@ mod tests {
 
     #[test]
     fn a_ready_child_is_left_running_and_the_upgrade_ends_promptly() {
-        static UPGRADING: AtomicBool = AtomicBool::new(true);
+        static UPGRADING: AtomicBool = AtomicBool::new(false);
         let (child, recv_ready) = spawn_with_ready_pipe("printf OK; exec sleep 30");
         let pid = child.id();
         let start = Instant::now();
 
-        let res = supervise_child(child, recv_ready, Duration::from_secs(60), &UPGRADING);
+        let res = supervise_child(
+            child,
+            recv_ready,
+            Duration::from_secs(60),
+            upgrading(&UPGRADING),
+        );
 
         assert!(res.is_ok());
         let elapsed = start.elapsed();
         assert!(elapsed < MAX_POLL_INTERVAL, "{elapsed:?}");
+        assert!(!UPGRADING.load(Ordering::Acquire));
         assert!(nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok());
         kill_and_reap(pid);
+    }
+
+    #[test]
+    fn only_one_upgrade_holds_the_flag_at_a_time() {
+        static UPGRADING: AtomicBool = AtomicBool::new(false);
+        let first = UpgradingGuard::acquire(&UPGRADING).expect("first");
+        assert!(UpgradingGuard::acquire(&UPGRADING).is_none());
+        drop(first);
+        assert!(!UPGRADING.load(Ordering::Acquire));
+        assert!(UpgradingGuard::acquire(&UPGRADING).is_some());
+    }
+
+    #[test]
+    fn an_upgrade_that_fails_to_launch_the_child_does_not_block_the_next_one() {
+        static UPGRADING: AtomicBool = AtomicBool::new(false);
+        let launch = |_: &FdPair, _: Vec<ListenerInfo>| {
+            Command::new("/nonexistent/ecdysis-upgrade-child").spawn()
+        };
+
+        for attempt in 0..2 {
+            match run_upgrade(Vec::new(), Duration::from_secs(1), &UPGRADING, launch) {
+                Err(UpgradeError::NotStarted(e)) => {
+                    assert!(!e.contains("Already in upgrade"), "attempt {attempt}: {e}")
+                }
+                Err(e) => panic!("attempt {attempt}: unexpected error: {e}"),
+                Ok(()) => panic!("attempt {attempt}: the upgrade cannot succeed"),
+            }
+        }
+        assert!(!UPGRADING.load(Ordering::Acquire));
     }
 
     #[test]
