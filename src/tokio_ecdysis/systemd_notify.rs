@@ -55,13 +55,12 @@ impl SystemdNotifier {
         let notify_sock_path =
             env::var("NOTIFY_SOCKET").map_err(|_| SystemdNotifierError::NotifySocketUnset)?;
 
-        let socket =
-            UnixDatagram::unbound().map_err(|err| SystemdNotifierError::SocketCreateError(err))?;
+        let socket = UnixDatagram::unbound().map_err(SystemdNotifierError::SocketCreateError)?;
 
         // connect to the systemd socket to avoid having to constantly specify the address
         socket
             .connect(notify_sock_path)
-            .map_err(|err| SystemdNotifierError::SocketConnectError(err))?;
+            .map_err(SystemdNotifierError::SocketConnectError)?;
 
         Ok(Self { socket })
     }
@@ -101,10 +100,7 @@ impl SystemdNotifier {
             std::time::Duration::from(clock_gettime(ClockId::CLOCK_MONOTONIC)?).as_micros();
 
         let monotime_mus = u64::try_from(monotime_mus).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                "CLOCK_MONOTONIC value is greater than the size of a u64",
-            )
+            io::Error::other("CLOCK_MONOTONIC value is greater than the size of a u64")
         })?;
 
         let monotime_mus_str = format!("{monotime_mus}");
@@ -119,12 +115,8 @@ impl SystemdNotifier {
     }
 
     pub async fn notify_extend_timeouts(&mut self, extension: Duration) -> io::Result<()> {
-        let extension_mus = u64::try_from(extension.as_micros()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                "extension value is greater than the size of a u64",
-            )
-        })?;
+        let extension_mus = u64::try_from(extension.as_micros())
+            .map_err(|_| io::Error::other("extension value is greater than the size of a u64"))?;
         let extension_mus_str = format!("{extension_mus}");
 
         let states = vec![("EXTEND_TIMEOUT_USEC", &extension_mus_str)];

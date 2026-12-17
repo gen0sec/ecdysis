@@ -325,7 +325,7 @@ impl TokioEcdysis {
         &self.inner
     }
 
-    /// Listen on a unix domain socket. Returns a [`StoppableStream`'] ready for the tokio reactor
+    /// Listen on a unix domain socket. Returns a [`StoppableStream`] ready for the tokio reactor
     pub fn listen_unix<P>(
         &self,
         stop_on_shutdown: StopOnShutdown,
